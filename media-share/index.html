@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Media Share</title>
+<style>
+:root { color-scheme: light dark; --bg:#f4f6f5; --card:#fff; --ink:#17211d; --soft:#5b6963; --line:#dbe2de; --accent:#0b6b50; --on:#fff; --bad:#b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111815; --card:#1b2420; --ink:#e8efeb; --soft:#a0afa8; --line:#303c36; --accent:#6fd3b0; --on:#06291e; --bad:#ffb4ab; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,sans-serif; }
+main { max-width:760px; margin:auto; padding:24px 16px calc(32px + env(safe-area-inset-bottom)); }
+h1 { margin:0 0 4px; font-size:1.6rem; }
+h2 { margin:32px 0 12px; font-size:1.1rem; }
+p { margin:0; color:var(--soft); }
+.pick { display:block; margin-top:20px; padding:16px; border-radius:12px; background:var(--accent); color:var(--on); font-weight:600; text-align:center; cursor:pointer; }
+.pick:focus-within { outline:3px solid var(--ink); outline-offset:2px; }
+.pick input { position:absolute; opacity:0; width:1px; height:1px; }
+details { margin-top:12px; color:var(--soft); }
+summary { padding:8px 0; cursor:pointer; }
+.up { margin-top:12px; overflow-wrap:anywhere; }
+progress { width:100%; accent-color:var(--accent); }
+.bad { color:var(--bad); }
+#files { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
+.view { display:grid; place-items:center; aspect-ratio:1; background:var(--line); color:var(--soft); text-decoration:none; }
+.view img { width:100%; height:100%; object-fit:cover; min-height:0; }
+.info { padding:10px 12px 0; font-size:.9rem; overflow-wrap:anywhere; flex:1; }
+.acts { display:flex; justify-content:space-between; padding:0 4px; }
+.acts > * { min-height:44px; padding:10px 8px; border:0; background:none; font:inherit; font-weight:600; color:var(--accent); text-decoration:none; cursor:pointer; }
+.acts button { color:var(--bad); font-weight:400; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Media Share</h1>
+  <p>Files are sent as they are, with no compression by this app.</p>
+  <label class="pick">Send photos, videos or files<input id="input" type="file" multiple></label>
+  <details>
+    <summary>Keeping full quality on iPhone</summary>
+    <p><b>Sending:</b> if the photo picker offers Options, choose the current/original format. If a video arrives smaller than expected, save it to the Files app first and send it from there.</p>
+    <p><b>Saving:</b> Save puts the file in Files. From there, use Share to add it to Photos.</p>
+  </details>
+  <div id="uploads" aria-live="polite"></div>
+  <h2>Shared files</h2>
+  <p id="status">Loading…</p>
+  <div id="files"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const size = b => { let i = 0; while (b >= 1000 && i < 3) { b /= 1000; i++; } return (i ? b.toFixed(1) : b) + ' ' + ['B', 'KB', 'MB', 'GB'][i]; };
+let shown = '';
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/files');
+    if (!r.ok) throw new Error(r.status === 403 ? 'This link has expired. Open the new link.' : 'Could not load files.');
+    const text = await r.text(), files = JSON.parse(text);
+    $('status').className = '';
+    $('status').textContent = files.length ? '' : 'Nothing here yet. Files sent from either phone appear here.';
+    if (text === shown) return;
+    shown = text;
+    $('files').replaceChildren(...files.map(card));
+  } catch (e) {
+    $('status').className = 'bad';
+    $('status').textContent = e instanceof TypeError ? 'Cannot reach the sharing device. Check that both are on the same Wi-Fi.' : e.message;
+  }
+}
+
+function card(f) {
+  const url = '/files/' + encodeURIComponent(f.name);
+  const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase() : 'FILE';
+  const view = el('a', { className: 'view', href: url, target: '_blank' }, f.kind === 'video' ? '▶ ' + ext : ext);
+  if (f.kind === 'image') {
+    const img = el('img', { loading: 'lazy', alt: f.name, src: url });
+    img.onerror = () => view.replaceChildren(ext); // e.g. HEIC in Chrome
+    view.replaceChildren(img);
+  }
+  const del = el('button', { type: 'button', textContent: 'Delete' });
+  del.onclick = async () => {
+    if (!confirm('Delete ' + f.name + ' for both of you?')) return;
+    try { await fetch(url, { method: 'DELETE' }); } catch {}
+    refresh();
+  };
+  return el('div', { className: 'card' }, view,
+    el('div', { className: 'info' }, f.name, el('p', { textContent: size(f.size) })),
+    el('div', { className: 'acts' }, el('a', { href: url + '?download', textContent: 'Save' }), del));
+}
+
+function send(file, row, bar, note) {
+  return new Promise(done => {
+    const x = new XMLHttpRequest();
+    const fail = m => { note.className = 'bad'; note.textContent = ' – ' + m; bar.remove(); done(); };
+    x.open('PUT', '/files/' + encodeURIComponent(file.name));
+    x.upload.onprogress = e => { bar.value = e.loaded / (e.total || 1); };
+    x.onload = () => { if (x.status !== 201) return fail(x.responseText); row.remove(); done(); };
+    x.onerror = () => fail('upload failed. Select it again to retry.');
+    x.send(file);
+  });
+}
+
+let queue = Promise.resolve();
+$('input').onchange = e => {
+  for (const file of [...e.target.files]) {
+    const bar = el('progress', { max: 1, value: 0 }), note = el('span', { textContent: ' (' + size(file.size) + ')' });
+    const row = el('div', { className: 'up' }, file.name, note, bar);
+    $('uploads').append(row);
+    queue = queue.then(() => send(file, row, bar, note)).then(refresh);
+  }
+  e.target.value = '';
+};
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+</script>
+</body>
+</html>
