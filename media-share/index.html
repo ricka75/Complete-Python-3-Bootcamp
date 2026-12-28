@@ -50,6 +50,8 @@ progress { width:100%; accent-color:var(--accent); }
 const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const size = b => { let i = 0; while (b >= 1000 && i < 3) { b /= 1000; i++; } return (i ? b.toFixed(1) : b) + ' ' + ['B', 'KB', 'MB', 'GB'][i]; };
+const online = location.protocol === 'https:';
+const PIECE = 8 * 1024 * 1024;
 let shown = '';
 
 async function refresh() {
@@ -64,7 +66,7 @@ async function refresh() {
     $('files').replaceChildren(...files.map(card));
   } catch (e) {
     $('status').className = 'bad';
-    $('status').textContent = e instanceof TypeError ? 'Cannot reach the sharing device. Check that both are on the same Wi-Fi.' : e.message;
+    $('status').textContent = e instanceof TypeError ? 'Cannot reach the sharing device. Check your connection and that share.py is still running.' : e.message;
   }
 }
 
@@ -72,7 +74,7 @@ function card(f) {
   const url = '/files/' + encodeURIComponent(f.name);
   const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase() : 'FILE';
   const view = el('a', { className: 'view', href: url, target: '_blank' }, f.kind === 'video' ? '▶ ' + ext : ext);
-  if (f.kind === 'image') {
+  if (f.kind === 'image' && (!online || f.size < 1e6)) { // previews are full files: save mobile data
     const img = el('img', { loading: 'lazy', alt: f.name, src: url });
     img.onerror = () => view.replaceChildren(ext); // e.g. HEIC in Chrome
     view.replaceChildren(img);
@@ -88,16 +90,39 @@ function card(f) {
     el('div', { className: 'acts' }, el('a', { href: url + '?download', textContent: 'Save' }), del));
 }
 
-function send(file, row, bar, note) {
-  return new Promise(done => {
+function put(url, body, onprogress) {
+  return new Promise((ok, no) => {
     const x = new XMLHttpRequest();
-    const fail = m => { note.className = 'bad'; note.textContent = ' – ' + m; bar.remove(); done(); };
-    x.open('PUT', '/files/' + encodeURIComponent(file.name));
-    x.upload.onprogress = e => { bar.value = e.loaded / (e.total || 1); };
-    x.onload = () => { if (x.status !== 201) return fail(x.responseText); row.remove(); done(); };
-    x.onerror = () => fail('upload failed. Select it again to retry.');
-    x.send(file);
+    x.open('PUT', url);
+    x.timeout = 300000;
+    x.upload.onprogress = e => onprogress(e.loaded);
+    x.onload = () => ok(x);
+    x.onerror = x.ontimeout = () => no(new Error('offline'));
+    x.send(body);
   });
+}
+
+async function send(file, row, bar, note) {
+  const id = [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const label = note.textContent;
+  let offset = 0, tries = 0;
+  for (;;) {
+    const piece = file.slice(offset, offset + PIECE);
+    const url = `/files/${encodeURIComponent(file.name)}?id=${id}&offset=${offset}&total=${file.size}`;
+    let problem = 'upload failed. Select the file again to retry.';
+    try {
+      const x = await put(url, piece, sent => { bar.value = (offset + sent) / (file.size || 1); });
+      if (x.status === 201) return row.remove();
+      if (x.status === 200) { offset += piece.size; tries = 0; note.textContent = label; continue; }
+      if (x.status === 507 || (x.status >= 400 && x.status < 500 && x.status !== 429)) {
+        problem = x.status === 403 ? 'this link has expired.' : x.responseText;
+        tries = 99;
+      }
+    } catch {}
+    if (++tries > 10) { note.className = 'bad'; note.textContent = ' – ' + problem; return bar.remove(); }
+    note.textContent = ' – connection lost, retrying…';
+    await new Promise(r => setTimeout(r, Math.min(1000 * 2 ** tries, 15000)));
+  }
 }
 
 let queue = Promise.resolve();

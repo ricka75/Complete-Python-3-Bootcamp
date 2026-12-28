@@ -6,7 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from share import clean_name, make_server
+from share import TunnelError, clean_name, close_tunnel, make_server, open_tunnel
 
 KEY = "testkey"
 
@@ -30,19 +30,39 @@ class ShareTest(unittest.TestCase):
         conn.close()
         return reply, data
 
+    def put(self, name, body, upload_id=None, offset=0, total=None):
+        upload_id = upload_id or os.urandom(8).hex()
+        total = len(body) if total is None else total
+        path = f"/files/{name}?id={upload_id}&offset={offset}&total={total}"
+        return self.call("PUT", path, body)
+
+    def test_pieces_with_lost_replies(self):
+        data = os.urandom(3000)
+        for offset, status in ((0, 200), (0, 200), (1000, 200), (2000, 201), (2000, 201)):
+            reply, _ = self.put("v.mov", data[offset:offset + 1000], "a" * 12, offset, 3000)
+            self.assertEqual(reply.status, status)
+        self.assertEqual(self.call("GET", "/files/v.mov")[1], data)
+        self.assertEqual(len(json.loads(self.call("GET", "/api/files")[1])), 1)
+
+    def test_bad_pieces_are_refused(self):
+        self.assertEqual(self.put("a", b"x", "b" * 12, 5, 10)[0].status, 409)
+        self.assertEqual(self.put("a", b"xx", "b" * 12, 0, 1)[0].status, 413)
+        self.assertEqual(self.put("a", b"x", "../../evil")[0].status, 400)
+        self.assertEqual(self.put("empty.txt", b"")[0].status, 201)
+
     def test_round_trip_is_byte_identical(self):
         original = os.urandom(5_000_001)
-        self.assertEqual(self.call("PUT", "/files/IMG%201.HEIC", original)[0].status, 201)
+        self.assertEqual(self.put("IMG%201.HEIC", original)[0].status, 201)
         self.assertEqual(self.call("GET", "/files/IMG%201.HEIC?download")[1], original)
 
     def test_same_name_is_not_overwritten(self):
-        self.call("PUT", "/files/a.jpg", b"one")
-        self.call("PUT", "/files/a.jpg", b"two")
+        self.put("a.jpg", b"one")
+        self.put("a.jpg", b"two")
         self.assertEqual(self.call("GET", "/files/a.jpg")[1], b"one")
         self.assertEqual(self.call("GET", "/files/a%20(2).jpg")[1], b"two")
 
     def test_ranges(self):
-        self.call("PUT", "/files/v.mov", b"0123456789")
+        self.put("v.mov", b"0123456789")
         for header, expected in (("bytes=0-1", b"01"), ("bytes=7-", b"789"), ("bytes=-2", b"89")):
             reply, data = self.call("GET", "/files/v.mov", Range=header)
             self.assertEqual((reply.status, data), (206, expected))
@@ -56,20 +76,45 @@ class ShareTest(unittest.TestCase):
 
     def test_cannot_leave_folder(self):
         self.assertEqual(self.call("GET", "/files/..%2F..%2Fetc%2Fpasswd")[0].status, 404)
-        self.call("PUT", "/files/..%2F..%2Fevil.jpg", b"x")
+        self.put("..%2F..%2Fevil.jpg", b"x")
         self.assertTrue((Path(self.tmp.name) / "evil.jpg").exists())
         self.assertEqual(clean_name("../.."), "file")
 
     def test_scriptable_files_are_downloaded_not_opened(self):
         for name in ("x.html", "x.svg"):
-            self.call("PUT", f"/files/{name}", b"x")
+            self.put(f"{name}", b"x")
             reply, _ = self.call("GET", f"/files/{name}")
             self.assertTrue(reply.headers["Content-Disposition"].startswith("attachment"))
 
     def test_delete(self):
-        self.call("PUT", "/files/a.jpg", b"x")
+        self.put("a.jpg", b"x")
         self.assertEqual(self.call("DELETE", "/files/a.jpg")[0].status, 200)
         self.assertEqual(json.loads(self.call("GET", "/api/files")[1]), [])
+
+
+@unittest.skipIf(os.name == "nt", "uses shell scripts as a stand-in for cloudflared")
+class TunnelTest(unittest.TestCase):
+    def fake(self, script):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "cloudflared"
+        path.write_text("#!/bin/sh\n" + script)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_address_is_found(self):
+        process, address = open_tunnel(1, self.fake(
+            "echo 'INF |  https://two-blue-cats.trycloudflare.com  |' >&2\n"
+            "echo 'INF Registered tunnel connection' >&2\nexec sleep 30\n"))
+        close_tunnel(process)
+        self.assertEqual(address, "https://two-blue-cats.trycloudflare.com")
+
+    def test_failure_is_reported(self):
+        with self.assertRaisesRegex(TunnelError, "no route"):
+            open_tunnel(1, self.fake(
+                "echo 'Post https://api.trycloudflare.com/tunnel: no route' >&2\nexit 1\n"))
+        with self.assertRaisesRegex(TunnelError, "README"):
+            open_tunnel(1, "/nonexistent/cloudflared")
 
 
 if __name__ == "__main__":
